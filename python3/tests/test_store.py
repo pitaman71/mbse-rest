@@ -12,8 +12,7 @@ import time
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
-from mbse.Schemas.Framework import JSON, Builders, Changes, Plain
-from mbse.Schemas.Framework.Transactions import Frame
+from mbse.Schemas.Framework import JSON, Builders, Changes, Plain, Transactions
 
 from mbse.Services.Rest import Service, Store
 
@@ -100,19 +99,22 @@ def test_a_transaction_spans_several_exec_calls_in_one_transaction_of_the_servic
         ("add", added("BK-3", "HtDP")), ("rename", renamed("BK-3", "How to Design Programs")),
         ("find", lambda t: named(t, "How to Design Programs")))}
     head, del_made = service.head, made.clear()
+    OfFrame = remote.registered("References.OfFrame")
+    frames = lambda items: [x for x in items if x.as_schema() is OfFrame]
     with remote.transaction() as txn:
-        (added_,) = [x for x in txn.exec(Frame(), expressions["add"], True) if isinstance(x, Frame)]
-        (halted,) = [x for x in txn.exec(Frame(), expressions["rename"], False) if isinstance(x, Frame)]
-        assert halted.remainder.subterm == "$.mutations[0].map.then[0].update"  # read-only: halted where it writes
-        assert halted.remainder.transaction is expressions["rename"]  # a position in the expression it was given
-        (resumed,) = [x for x in txn.exec(halted, halted.remainder, True) if isinstance(x, Frame)]
-        (found,) = [x for x in txn.exec(Frame(), expressions["find"], True) if isinstance(x, Frame)]
+        (added_,) = frames(txn.exec(lambda f: f, expressions["add"], True))
+        (halted,) = frames(txn.exec(lambda f: f, expressions["rename"], False))
+        assert halted.remainder.get() == "$.mutations[0].map.then[0].update"  # read-only: halted where it writes
+        rest = Transactions.remainder(expressions["rename"], halted.remainder.get())  # a position in the expression
+        assert Transactions.subterm(rest) == halted.remainder.get()
+        (resumed,) = frames(txn.exec(halted, rest, True))
+        (found,) = frames(txn.exec(lambda f: f, expressions["find"], True))
         assert service.head == head  # nothing committed yet
     assert [method for method, _ in made] == ["POST"] * 6  # open, four execs, commit: one transaction
     assert made[0][1] == "/transactions" and made[-1][1].endswith("/commit")
     assert names(service.store) == ["How to Design Programs", "LISP 1.5", "SICP"] and service.head != head
     sets = lambda frame: [change["property"]["set"] for change in Plain.ToPlain(remote)(
-        frame.journal.as_schema(), frame.journal)["changes"] if "set" in change.get("property", {})]
+        OfFrame, frame)["journal"]["changes"] if "set" in change.get("property", {})]
     assert sets(found) == [{"holder": "b", "name": "name", "value": "How to Design Programs"}]  # each frame its journal
     assert sets(added_) == [{"holder": "b", "name": "name", "value": "HtDP"}] and sets(resumed) == sets(found)
 
@@ -134,7 +136,7 @@ def test_a_refusal_below_aborts_both(api):
     assert service._open is None  # the service's transaction dropped with it
     with pytest.raises(RuntimeError, match="stop"):
         with client.transaction() as txn:
-            list(txn.exec(Frame(), added("BK-3", "Dropped"), True))
+            list(txn.exec(lambda f: f, added("BK-3", "Dropped"), True))
             raise RuntimeError("stop")  # the cache layer's raises: the service's is dropped
     assert service.head == head and names(service.store) == ["LISP 1.5", "SICP"] and names(client) == []
     assert service._open is None
@@ -258,7 +260,7 @@ def test_a_refusal_kind_and_a_status_reach_the_client_as_errors():
         remote.transaction(expression)
     with pytest.raises(Store.Unavailable, match="before its completion marker"):
         with remote.transaction() as txn:
-            txn.exec(Frame(), expression, True)
+            txn.exec(lambda f: f, expression, True)
 
 
 def test_a_transaction_ended_refuses_its_exec(api):
@@ -266,7 +268,7 @@ def test_a_transaction_ended_refuses_its_exec(api):
     with remote.transaction() as txn:
         pass
     with pytest.raises(ValueError, match="has ended"):
-        txn.exec(Frame(), remote.Mutations.OfTransaction(lambda t: t.mutations([])), True)
+        txn.exec(lambda f: f, remote.Mutations.OfTransaction(lambda t: t.mutations([])), True)
 
 
 def test_the_change_feed_read_from_any_position(api):

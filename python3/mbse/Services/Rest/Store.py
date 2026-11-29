@@ -9,10 +9,11 @@ written against mbse-schemas' public interface alone
 `Builders.Store` holding the schemas alone, whose transaction is one of the service's store, held open by the service
 for as long as its own (`Service`'s request sequence):
 
-- `transaction()` opens one (`POST /transactions`); its `exec(frame, remainder, allow_write, terminal)` is a request
-  (`POST /transactions/{id}/exec`) carrying the expression, the subterm the remainder starts at, the input frames and
-  whether terminal frames are asked for, answered with the stream of frames, each its journal, read back as a frame of
-  this store's (`item_of`), its remainder a position in the expression given; the scope's end commits it (`POST /transactions/{id}/commit`), a refusal raised as the error
+- `transaction()` opens one (`POST /transactions`); its `exec(frame, remainder, allow_write)` is a request
+  (`POST /transactions/{id}/exec`) carrying the expression, the subterm the remainder starts at
+  (`Transactions.subterm`), and the input frames, each a `References.OfFrame` value, answered with the stream `txn.exec`
+  gave there, each item read back as this store's `References.OfFrame` or `References.OfEnd` value, terminal frames
+  among them, a frame's remainder a position in the expression given; the scope's end commits it (`POST /transactions/{id}/commit`), a refusal raised as the error
   the service's store raised (`ValueError`, `TypeError` or `LookupError`), or, where it raises, drops it
   (`DELETE /transactions/{id}`). What the service's follow gave of it as it committed is given to this store's
   followers within the commit, so that a cache layer over it takes it into its own transaction; where the change feed
@@ -43,13 +44,10 @@ import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-import re
-
-from mbse.Schemas.Framework import JSON, Builders, Errors, Plain, References
-from mbse.Schemas.Framework.Transactions import Frame, FrameError, Remainder
+from mbse.Schemas.Framework import JSON, Builders, Plain, Transactions
 
 __all__ = ["Transport", "Http", "Remote", "Store", "Transaction", "ServiceError", "Gone", "Unavailable", "REFUSALS",
-           "CATCH_UP", "POLLED", "item", "end", "frame_of", "item_of", "at"]
+           "CATCH_UP", "POLLED", "item", "end"]
 
 PlainData = Any
 
@@ -71,41 +69,31 @@ POLLED = "polled"
 #
 # Each item of a stream is a `References.OfItem` value, written and read by mbse-schemas' own `JSON`, one a line: no
 # format of mbse-rest's own (mbse-basis [PRI-018: no model needs code to read or write](mbse:mbse-basis/docs/PRINCIPLES.md#PRI-018),
-# [PRI-024: the plain form, carried as written](mbse:mbse-basis/docs/PRINCIPLES.md#PRI-024)). What a frame is made of
-# in a process, a `Transactions.Frame`, is read from its value through the visitors: mbse-schemas gives `References.of`,
-# a frame's value, and no function giving the frame of a value (reported as a gap of mbse-schemas 0.38.0); nor one
-# reading a subterm, `$.mutations[0].map`, as the position a `Transactions.Remainder` holds, which `at` does.
+# [PRI-024: the plain form, carried as written](mbse:mbse-basis/docs/PRINCIPLES.md#PRI-024)). What `txn.exec` takes and
+# gives is those values themselves, `References.OfFrame` and `References.OfEnd`, and the visitor of the term where the
+# rest starts, which `Transactions.remainder` resolves from a frame's `remainder` and `Transactions.subterm` writes as
+# the wire does: nothing of a frame is read here, but which branch of an item is held, a branch not held reading as
+# empty, and, where a frame is annotated with an error, the error its kind names (`_raised`), which mbse-schemas gives
+# no public function for (a gap of mbse-schemas 0.40.0).
 
 
-def item(store: Any, given: Any) -> Any:
-    """An item of a frame stream `txn.exec` gave, a frame or a completion marker, as a `References.OfItem` value."""
-    reference = References.of(store, given)
-    return store.References.OfItem(lambda u: u.frame(reference) if isinstance(given, Frame) else u.end(reference))
+def item(store: Any, value: Any) -> Any:
+    """An item of a frame stream `txn.exec` gave, a `References.OfFrame` or a `References.OfEnd` value, as a
+    `References.OfItem` value."""
+    if value.as_schema() is store.registered("References.OfFrame"):
+        return store.References.OfItem(lambda u: u.frame(value))
+    return store.References.OfItem(lambda u: u.end(value))
 
 
 def end(store: Any) -> Any:
-    """The completion marker of a whole stream, `{"end": None}`, as a `References.OfItem` value: a stream's last item."""
-    return item(store, {"end": None})
+    """The completion marker of a whole stream, `{"end": {}}`, a `References.OfItem` value: a stream's last item."""
+    return item(store, store.References.OfEnd(lambda e: e))
 
 
-_STEP = re.compile(r'\.([A-Za-z_][A-Za-z0-9_]*)|\[(\d+)\]|\[("(?:[^"\\]|\\.)*")\]')
-
-
-def at(subterm: str) -> tuple[str | int, ...]:
-    """The position a subterm names, `$.mutations[0].map.then[0].update`, as `Transactions.Remainder` holds it, the
-    inverse of mbse-schemas' `Errors.path`; refused (`ValueError`) where it is no subterm."""
-    steps: list[str | int] = []
-    rest = subterm[1:] if subterm.startswith("$") else None
-    while rest:
-        match = _STEP.match(rest)
-        if match is None:
-            break
-        name, index, quoted = match.groups()
-        steps.append(name if name is not None else int(index) if index is not None else json.loads(quoted))
-        rest = rest[match.end():]
-    if rest is None or rest or Errors.path(*steps) != subterm:
-        raise ValueError(f"not a subterm: {subterm!r}")
-    return tuple(steps)
+def _held(value: Any) -> Any:
+    """What a `References.OfItem` value holds, a `References.OfFrame` or a `References.OfEnd` value."""
+    frame = value.frame
+    return frame if frame.as_schema() is not None else value.end
 
 
 def _object(member: Any) -> Any:
@@ -128,31 +116,14 @@ def _elements(member: Any) -> list[tuple[Any, Any]]:
     return found
 
 
-def frame_of(store: Any, value: Any, transaction: Any = None, given: bool = False) -> Frame:
-    """The frame a `References.OfFrame` value of `store`'s is, read through its visitors: its bindings, its journal's
-    symbols, each by its reference; its errors, each raised as its kind names it (`REFUSALS`, else `RuntimeError`);
-    its scope; whether it is terminal; its journal, but where it is `given` to `txn.exec`, as a layer above gives one;
-    and, where `transaction` is the expression it was executed over, its remainder in it."""
-    journal = _object(value.journal)
-    bound = {} if journal is None else {
-        name: _object(_object(symbol).reference) for name, symbol in _elements(journal.symbols)}
-    errors = []
+def _raised(value: Any) -> None:
+    """Raises the first error a `References.OfFrame` value is annotated with, as its kind names it (`REFUSALS`, else
+    `RuntimeError`), as mbse-schemas raises the error an annotation stands for where a scope commits nothing; nothing
+    where it is annotated with none."""
     for _, element in _elements(value.errors):
         error = _object(element)
         kind, message = error.kind.get() or "RuntimeError", error.message.get() or ""
-        errors.append(FrameError(error.subterm.get() or "$", kind, message, REFUSALS.get(kind, RuntimeError)(message)))
-    remainder = value.remainder.get()
-    return Frame(bound, errors, None if remainder is None or transaction is None else Remainder(transaction, at(remainder)),
-                 value.scope.get(), None if given else journal, bool(value.terminal.get()))
-
-
-def item_of(store: Any, value: Any, transaction: Any) -> Frame | dict[str, Any]:
-    """What a `References.OfItem` value of `store`'s is, as `txn.exec` gives it in a process: a frame (`frame_of`), or
-    the completion marker `{"end": scope}`."""
-    held = value.frame
-    if held.as_schema() is not None:
-        return frame_of(store, held, transaction)
-    return {"end": value.end.scope.get()}
+        raise REFUSALS.get(kind, RuntimeError)(message)
 
 
 class ServiceError(RuntimeError):
@@ -276,6 +247,12 @@ def _installs(remote: Remote, plain: PlainData) -> bool:
     return False
 
 
+def _from_root(expression: Any, subterm: str) -> bool:
+    """Whether a subterm of `expression` is where it starts: the expression itself, `$`, or its root term, as an install
+    reaches a layer, from a cache layer's copy of it or from a caller."""
+    return subterm == "$" or any(Transactions.subterm(entry.term) == subterm for entry in expression.mutations)
+
+
 class Transaction:
     """A transaction of the service's store, open for one of this store's: what a cache layer over the store is given
     by `transaction()`. It lives as long as its scope, within this store's own transaction, `local`, which runs the
@@ -285,33 +262,33 @@ class Transaction:
         self._remote, self.id, self._local = remote, id, local
         self.ended = False
 
-    def exec(self, frame: Any, remainder: Any, allow_write: bool, terminal: bool = False) -> Iterator[Any]:
+    def exec(self, frame: Any, remainder: Any, allow_write: bool) -> Iterator[Any]:
         """Executes the suffix of a transaction's expression over input frames within the service's transaction, as
-        `Transactions.Transaction.exec` does in a process: `frame`, a frame or a stream of them; `remainder`, a
-        `Transactions.Remainder` or a whole transaction's expression, of this store's; terminal frames given where
-        `terminal`, as a cache layer above asks for them. Gives the stream the service gave, each item read as this
-        store's, each frame its journal, a frame's remainder a position in the same expression; an error of no one
-        frame raised as the service's store raised it."""
+        `Transactions.Transaction.exec` does in a process, taking and giving what it does: `frame`, a
+        `References.OfFrame` value of this store's, a callback building one, or a stream of them; `remainder`, the
+        visitor of the term where execution starts, of a `Mutations.OfTransaction` of this store's, the expression
+        itself, a callback building one, or None, nothing. Gives the stream the service gave, each item this store's
+        `References.OfFrame` or `References.OfEnd` value, terminal frames among them, for the outermost caller to leave
+        out; an error of no one frame raised as the service's store raised it."""
         if self.ended:
             raise ValueError("a transaction's exec runs within it: this one has ended (store.transaction)")
         remote = self._remote
-        expression = remainder.transaction if isinstance(remainder, Remainder) else remainder
-        plain = Plain.ToPlain(remote).Transaction(expression)
-        inputs = [frame] if isinstance(frame, Mapping) else list(frame)
-        if (not isinstance(remainder, Remainder) or len(remainder.at) <= 3) and _installs(remote, plain):
-            made = [item for item in self._local.exec(inputs, expression, allow_write) if isinstance(item, Frame)]
-            failed = next((each for each in made if each.errors), None)
-            if failed is not None and failed.errors[0].error is not None:
-                raise failed.errors[0].error
         OfFrame, OfItem = remote.registered("References.OfFrame"), remote.registered("References.OfItem")
-        body = {"expression": plain, "frames": [Plain.ToPlain(remote)(OfFrame, References.of(remote, given))
-                                                for given in inputs], "write": allow_write, "terminal": terminal}
-        if isinstance(remainder, Remainder):
-            body["remainder"] = remainder.subterm
+        term = remainder if remainder is None or hasattr(remainder, "as_schema") else remote.expressed(remainder)
+        inputs = [frame] if hasattr(frame, "as_schema") or callable(frame) else list(frame)
+        inputs = [given if hasattr(given, "as_schema") else remote.References.OfFrame(given) for given in inputs]
+        body: dict[str, Any] = {"expression": None, "frames": [Plain.ToPlain(remote)(OfFrame, given) for given in inputs],
+                                "write": allow_write}
+        if term is not None:  # else nothing to execute, each frame given back as it is
+            expression = Transactions.expression(term)
+            body["expression"], body["remainder"] = Plain.ToPlain(remote).Transaction(expression), Transactions.subterm(term)
+            if _from_root(expression, body["remainder"]) and _installs(remote, body["expression"]):
+                for made in self._local.exec(inputs, expression, allow_write):
+                    if made.as_schema() is OfFrame:
+                        _raised(made)
         text = remote._rest.send("POST", f"/transactions/{self.id}/exec", body)
-        items = [item_of(remote, JSON.FromJSON(remote)(OfItem, line), expression)
-                 for line in text.splitlines() if line.strip()]
-        if not items or items[-1] != {"end": None}:
+        items = [_held(JSON.FromJSON(remote)(OfItem, line)) for line in text.splitlines() if line.strip()]
+        if not items or items[-1].as_schema() is OfFrame or items[-1].scope.get() is not None:
             raise Unavailable(503, "the service's stream ended before its completion marker: nothing it gave is whole")
         return iter(items[:-1])
 
@@ -345,14 +322,16 @@ class Remote(Builders.Store):
         """With no `spec`, the scope of a transaction of the service's store, giving it (`Transaction`): committed where
         the scope ends, dropped where it raises; this store's own transaction, which runs the installs it is given,
         commits after it. With a transaction's expression, it executed over one empty frame,
-        writing, within one, its frames given back; the first error annotated on one raised."""
+        writing, within one, its frames given back, each a `References.OfFrame` value, its terminal ones left out, as
+        the outermost caller leaves them; the first error annotated on one raised."""
         if spec is None:
             return self._opened()
+        OfFrame = self.registered("References.OfFrame")
         with self._opened() as txn:
-            frames = [item for item in txn.exec(Frame(), spec, True) if isinstance(item, Frame)]
-            failed = next((frame for frame in frames if frame.errors), None)
-            if failed is not None:
-                raise failed.errors[0].error or RuntimeError(failed.errors[0].message)
+            frames = [item for item in txn.exec(lambda f: f, spec, True)
+                      if item.as_schema() is OfFrame and not item.terminal.get()]
+            for frame in frames:
+                _raised(frame)
         return frames
 
     @contextlib.contextmanager
