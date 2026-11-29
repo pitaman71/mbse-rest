@@ -15,7 +15,7 @@ builds the application from `MBSE_REST_*` variables, as `python -m mbse.Services
 | `GET /schemas` | [CAP-002: named schema list](mbse:mbse-basis/docs/capabilities/CAP-002.md) | the install transactions the service was given, in order, each a transaction's expression: a client given no installs of its own runs them |
 | `GET /schemas/{name}` | [CAP-003: schema inspector](mbse:mbse-basis/docs/capabilities/CAP-003.md) | 501 until mbse-schemas writes one schema object as a document (CAP-003, Blocked) |
 | `POST /transactions` | [CAP-308: stacking by mutation transactions, in one round trip](mbse:mbse-basis/docs/capabilities/README.md#CAP-308) | a transaction of the store opened for the client's: `{"transaction": id, "feed", "head"}`, the change feed's position as it opened |
-| `POST /transactions/{id}/exec` | [CAP-308: stacking by mutation transactions, in one round trip](mbse:mbse-basis/docs/capabilities/README.md#CAP-308) | `{"expression", "remainder", "frames", "write", "terminal"}` executed within it, `txn.exec`: its stream, one `References.OfItem` a line (NDJSON), each frame its journal, terminal frames among them where `terminal`, the last `{"end": {}}` |
+| `POST /transactions/{id}/exec` | [CAP-308: stacking by mutation transactions, in one round trip](mbse:mbse-basis/docs/capabilities/README.md#CAP-308) | `{"expression", "remainder", "frames", "write"}` executed within it, `txn.exec`: its stream, one `References.OfItem` a line (NDJSON), each frame its journal, terminal frames among them, the last `{"end": {}}` |
 | `POST /transactions/{id}/commit` | [CAP-308: stacking by mutation transactions, in one round trip](mbse:mbse-basis/docs/capabilities/README.md#CAP-308) | committed: `{"head", "journal", "after"}`, the change feed's position once it has, what the store's follow gave of it, a `Changes.Journal`, and the feed's position just before it |
 | `DELETE /transactions/{id}` | [CAP-308: stacking by mutation transactions, in one round trip](mbse:mbse-basis/docs/capabilities/README.md#CAP-308) | dropped, nothing written: `{}` |
 | `GET /changes?after=id&feed=id&wait=s` | [CAP-290: a service's store stacked, with no snapshot](mbse:mbse-basis/docs/capabilities/README.md#CAP-290) | `{"feed", "head", "journal"}`: the transactions the store committed after the one of id `after`, in order, a `Changes.Journal` as plain data; `head`, the id of the last |
@@ -24,8 +24,8 @@ builds the application from `MBSE_REST_*` variables, as `python -m mbse.Services
 
 A client's transaction is a request sequence: `POST /transactions` opens one of the store's; each `exec` of the
 client's is a `POST /transactions/{id}/exec`, whose body is the expression, `Plain.ToPlain(store).Transaction`'s, the
-subterm its `remainder` starts at (none: the whole of it), the input frames, each a `References.OfFrame` as plain
-data, and whether it writes; then `POST /transactions/{id}/commit`, or `DELETE /transactions/{id}` where the client's
+subterm its `remainder` starts at, as `Transactions.subterm` writes it (none: the whole of it), or null where nothing
+is to be executed, the input frames, each a `References.OfFrame` as plain data, and whether it writes; then `POST /transactions/{id}/commit`, or `DELETE /transactions/{id}` where the client's
 transaction raises. The service reads the expression in its store, stamps it where it writes (`stamp`), and executes it
 within the transaction open; its stream is written as mbse-schemas writes each item, a `References.OfItem` value. The store commits, the layers below it first,
 where the client commits: the client's layer below commits before the client does, as in a process. One transaction is
@@ -70,8 +70,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from mbse.Journals.Framework import Journals
-from mbse.Schemas.Framework import JSON, Builders, Plain
-from mbse.Schemas.Framework.Transactions import Frame, Remainder
+from mbse.Schemas.Framework import JSON, Builders, Plain, Transactions
 
 from . import Store, Views
 
@@ -176,28 +175,14 @@ class _Named:
         return getattr(self._store, name)
 
 
-def _read(store: Any, txn: Any, plain: PlainData) -> Any:
-    """A transaction's expression, read in `store` while `txn`, its transaction, is open, built outside the
-    transaction's proposals, as an expression is (object identity 94 in mbse-basis
-    [CAP-138: mutation expressions over frame streams](mbse:mbse-basis/docs/capabilities/CAP-138.md#decided)): by the
-    callback `txn.exec` builds an expression with, the expression it builds empty but for the expression's `uid`,
-    `when`, `session` and `where`, so that nothing is executed, and where it is the first a transaction is given, its
-    record (`Provenance`) is the expression's. Its stream is read only where `txn.exec` builds no expression until it
-    is, as one that wraps a store's own may."""
+def _read(store: Any, plain: PlainData) -> Any:
+    """A transaction's expression, read in `store` while its transaction is open, built outside the transaction's
+    proposals, as an expression is (object identity 94 in mbse-basis
+    [CAP-138: mutation expressions over frame streams](mbse:mbse-basis/docs/capabilities/CAP-138.md#decided)): within a
+    callback `store.expressed` builds an expression with, which builds none of its own. `txn.exec`, given it, takes
+    it as the transaction's own where it is the first it is given: its record's (`Provenance`)."""
     built: list[Any] = []
-    schema = store.registered("Mutations.OfTransaction")
-
-    def build(t: Any) -> Any:
-        built.append(Plain.FromPlain(store).Transaction(plain))
-        for name, value in plain.items():
-            if name in schema.properties and value is not None:
-                t = getattr(t, name)(Plain.FromPlain(store).Value(schema.properties[name].schema, value)
-                                     if isinstance(value, dict) else value)
-        return t
-
-    stream = txn.exec(Frame(), build, False)
-    if not built:
-        list(stream)
+    store.expressed(lambda t: built.append(Plain.FromPlain(store).Transaction(plain)) or t)
     return built[0]
 
 
@@ -418,38 +403,42 @@ class Service:
 
     def exec(self, transaction: str, body: PlainData) -> list[str]:
         """Executes, within the client's transaction of id `transaction`, `body`'s `expression`, a transaction's
-        expression, from the subterm its `remainder` names (the whole of it where none), over its input `frames`, each
-        a `References.OfFrame` (one, empty, where none are given), writing where `write` (the default), its terminal
-        frames given too where `terminal` (not by default), as a layer above asks for them: the stream `txn.exec`
-        gives, each item a `References.OfItem` value as mbse-schemas' `JSON` writes it (`Store.item`), then the end of
-        the whole stream, `{"end": {}}`. Each input frame is read as mbse-schemas reads a `References.OfFrame` value,
-        which refuses one written before a frame was its journal. Refused (400) where the store
-        refuses what no one frame met, or the body is malformed; the transaction stays open, for the client to abort.
-        Where the store fails otherwise, the transaction is dropped (503)."""
+        expression, from the subterm its `remainder` names, as `Transactions.remainder` resolves it (the whole of it,
+        `$`, where none is named), or, where it is null, nothing, each frame given back as it is, over its input
+        `frames`, each a `References.OfFrame` (one,
+        empty, where none are given), writing where `write` (the default): the stream `txn.exec` gives, terminal frames
+        among it, each item a `References.OfItem` value as mbse-schemas' `JSON` writes it (`Store.item`), then the end
+        of the whole stream, `{"end": {}}`. Each input frame is read as mbse-schemas reads a `References.OfFrame`
+        value, and given to `txn.exec` as read. Refused (400) where the store refuses what no one frame met, or the body
+        is malformed; the transaction stays open, for the client to abort. Where the store fails otherwise, the
+        transaction is dropped (503)."""
         with self._lock:
             held = self._holding(transaction)
             held.last = time.monotonic()
             try:
-                if not isinstance(body, dict) or not isinstance(body.get("expression"), dict):
-                    raise ValueError("an exec is {\"expression\", \"remainder\", \"frames\", \"write\", \"terminal\"}, its "
-                                     "expression "
-                                     "a transaction's, a JSON object")
-                plain = stamp(body["expression"], held.session, self.user, lambda: held.when, lambda: held.uid)
-                if held.first is None:
-                    held.first = plain.get("uid") if isinstance(plain.get("uid"), str) else None
-                if held.scope is None:  # its first: read, then the store's transaction opened
-                    expression = Plain.FromPlain(self.store).Transaction(plain)
+                given = body.get("expression", False) if isinstance(body, dict) else False
+                subterm = body.get("remainder") if isinstance(body, dict) else None
+                if not (isinstance(given, dict) or given is None and subterm is None):
+                    raise ValueError("an exec is {\"expression\", \"remainder\", \"frames\", \"write\"}, its "
+                                     "expression a transaction's, a JSON object, or null, nothing to execute")
+                expression = None
+                if given is not None:
+                    plain = stamp(given, held.session, self.user, lambda: held.when, lambda: held.uid)
+                    if held.first is None:
+                        held.first = plain.get("uid") if isinstance(plain.get("uid"), str) else None
+                    if held.scope is None:  # its first: read, then the store's transaction opened
+                        expression = Plain.FromPlain(self.store).Transaction(plain)
+                    else:
+                        expression = _read(self.store, plain)
+                if held.scope is None:
                     scope = self.store.transaction()
                     held.txn, held.scope = scope.__enter__(), scope
-                else:
-                    expression = _read(self.store, held.txn, plain)
-                subterm = body.get("remainder")
-                given = expression if subterm is None else Remainder(expression, Store.at(subterm))
+                remainder = None if expression is None else Transactions.remainder(
+                    expression, "$" if subterm is None else subterm)
                 OfFrame, OfItem = self.store.registered("References.OfFrame"), self.store.registered("References.OfItem")
-                inputs = [Store.frame_of(self.store, Plain.FromPlain(self.store)(OfFrame, frame), given=True)
-                          for frame in (body.get("frames") or [{}])]
+                inputs = [Plain.FromPlain(self.store)(OfFrame, frame) for frame in (body.get("frames") or [{}])]
                 items = [JSON.ToJSON(self.store)(OfItem, Store.item(self.store, x)) for x in held.txn.exec(
-                    inputs[0] if len(inputs) == 1 else inputs, given, bool(body.get("write", True)), bool(body.get("terminal", False)))]
+                    inputs[0] if len(inputs) == 1 else inputs, remainder, bool(body.get("write", True)))]
             except REFUSALS as error:
                 raise Refused(400, _describe(error)) from error
             except Exception as error:  # the store's own, a layer below it for one, whatever it raises

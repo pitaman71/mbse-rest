@@ -103,33 +103,17 @@ async function run(module: string): Promise<void> {
 
 /** BLW's setup, its layer below a cache layer over mbse-rest's client of a service of its own, which an install given to
  * the cache layer reaches through `exec` (mbse-schemas 0.35.0, BLW-15); BLW-11's count of what is forwarded, the cache
- * layer's alone; BLW-12's frame binding a counted object, which crosses from the service refused, its symbol left
- * out; and, in BLW-02, BLW-10 and BLW-17, what the layer below, itself a cache layer, neither holds nor gives within a
- * transaction in mbse-schemas 0.38.0: a terminal frame its own layer below gave back, and an object a write made there. */
+ * layer's alone; and, in BLW-10, what the layer below, itself a cache layer, does not hold within a transaction
+ * (mbse-schemas 0.40.0): an object a write made in its own layer below. */
 const OVER_REST: [string, string, number][] = [
   ["const lower = seeded(new B.Store());", "const lower = seeded((globalThis as any).__servedOverRest());", 1],
   // BLW-11 counts what the cache layer forwards: the layer below, a cache layer too, forwards to the service besides
   ["    sent.push(rest.subterm);", "    if (this.store === cache) sent.push(rest.subterm);", 1],
-  // BLW-12: a frame binding a counted object crosses from the service with that symbol left out, annotated with why
-  [`    raises(LookupError, () => noted.get("n"), "symbol 'n' of the frame: a counted 'crm.Note' has no reference");`,
-    `    assert(!noted.has("n") && noted.errors[0].message.startsWith("symbol 'n' of the frame: a counted 'crm.Note' has no reference"));`, 1],
-  // BLW-02: the layer below is itself a cache layer, and a cache layer gives a terminal frame that comes back from its
-  // own layer below to no caller, though a cache layer above asks for terminal frames (mbse-schemas 0.38.0,
-  // `_fromBelow`): the cache layer above does not apply its journal within the transaction; its follow brings it after
-  [`    assert(frames(all).length === 0 && equal([...cache.extent("crm.Person")].map((p: any) =>
-      [p.name.get(), cache.member(p, "age")]), [["Cy", 31n]])); // applied within it`,
-    `    assert(frames(all).length === 0); // not applied within it: the layer below, a cache layer, gave it no caller`, 1],
   // BLW-10: what a write through the cache layer makes below, the layer below, a cache layer, does not hold within the
   // transaction: the frame it is given back names it by its reference, and a cache layer applies a frame's journal to
-  // the objects it holds alone (mbse-schemas 0.38.0); its follow brings it once committed
+  // the objects it holds alone (mbse-schemas 0.40.0); its follow brings it once committed
   [`    assert(lower.singleton("crm.TheBook").contacts({ key: "gus" }).name.get() === "Gus"); // below, within it`,
     `    // not read below within it: the layer below, a cache layer, holds what its own layer below made only once committed`, 1],
-  // BLW-17: as in BLW-02, the layer below, a cache layer, gives the terminal frames that come back to it to no caller:
-  // the cache layer above applies their journals only by its follow, once committed, and with no follow, not at all
-  [`    assert(equal([...cache.extent("crm.Person")].map((p: any) => [p.name.get(), cache.member(p, "age")]), [["Cy", 50n]])); // its journal`,
-    `    assert(equal([...cache.extent("crm.Person")].map((p: any) => [p.name.get(), cache.member(p, "age")]), [["Cy", null]])); // no journal given`, 1],
-  [`  assert(equal(people(cache), [["Cy", 51n, []]]) && people(lower).some((each: any) => equal(each, ["Cy", 51n, []])));`,
-    `  assert(equal(people(cache), [["Cy", 50n, []]]) && people(lower).some((each: any) => equal(each, ["Cy", 51n, []])));`, 1],
 ];
 
 describe("mbse-schemas' BLW, over REST", () => {
@@ -140,7 +124,6 @@ describe("mbse-schemas' BLW, over REST", () => {
   });
 });
 
-const { Frame } = Transactions;
 let counter = 0;
 
 /** The books on the shelf, by name, sorted, read within a transaction of a store that holds them all. */
@@ -174,13 +157,13 @@ function nameOf(store: any, id: string): string {
   return store.transaction(() => store.singleton("lib.TheShelf").books({ id }).name.get());
 }
 
-/** The frames of a stream, its completion markers left out. */
+/** The frames of a stream, each a `References.OfFrame` value, its completion markers left out. */
 function frames(stream: any): any[] {
   const given: any[] = [];
   let failure: { error: unknown } | null = null;
   stream.subscribe({ next: (item: any) => given.push(item), error: (error: unknown) => { failure = { error }; } });
   if (failure !== null) throw (failure as { error: unknown }).error;
-  return given.filter((item) => item instanceof Frame);
+  return given.filter((item) => item.as_schema().name === "References.OfFrame");
 }
 
 /** A transport to the service at `url`, and the requests made through it, each its method and its path. */
@@ -227,15 +210,17 @@ describe("the client", () => {
     const before = feed(url).length;
     made.length = 0;
     remote.transaction((txn: any = null) => {
-      const [first] = frames(txn.exec(new Frame(), add, true));
-      const [halted] = frames(txn.exec(new Frame(), rename, false));
-      assert.equal(halted.remainder.subterm, "$.mutations[0].map.then[0].update"); // read-only: halted where it writes
-      assert.equal(halted.remainder.transaction, rename); // a position in the expression it was given
-      const [resumed] = frames(txn.exec(halted, halted.remainder, true));
-      const [found] = frames(txn.exec(new Frame(), find, true));
-      const sets = (frame: any): unknown[] => ((Plain.ToPlain(remote)(frame.journal.as_schema(), frame.journal) as
-        Map<string, any>).get("changes") as Map<string, any>[]).filter((change) => change.get("property")?.has("set"))
-        .map((change) => J.dumps(change.get("property").get("set")));
+      const [first] = frames(txn.exec((f: any) => f, add, true));
+      const [halted] = frames(txn.exec((f: any) => f, rename, false));
+      assert.equal(halted.remainder.get(), "$.mutations[0].map.then[0].update"); // read-only: halted where it writes
+      const rest = Transactions.remainder(rename, halted.remainder.get()); // a position in the expression
+      assert.equal(Transactions.subterm(rest), halted.remainder.get());
+      const [resumed] = frames(txn.exec(halted, rest, true));
+      const [found] = frames(txn.exec((f: any) => f, find, true));
+      const OfFrame = remote.registered("References.OfFrame");
+      const sets = (frame: any): unknown[] => (((Plain.ToPlain(remote)(OfFrame, frame) as Map<string, any>)
+        .get("journal") as Map<string, any>).get("changes") as Map<string, any>[])
+        .filter((change) => change.get("property")?.has("set")).map((change) => J.dumps(change.get("property").get("set")));
       assert.deepEqual(sets(found), ['{"holder": "b", "name": "name", "value": "How to Design Programs"}']); // its journal
       assert.deepEqual(sets(first), ['{"holder": "b", "name": "name", "value": "HtDP"}']);
       assert.deepEqual(sets(resumed), sets(found));
@@ -257,7 +242,7 @@ describe("the client", () => {
     assert.throws(() => client.transaction(doubled),
       (e: Error) => e instanceof LookupError && /has more than one owner/.test(e.message));
     assert.throws(() => client.transaction((txn: any = null) => {
-      frames(txn.exec(new Frame(), added("BK-3", "Dropped"), true));
+      frames(txn.exec((f: any) => f, added("BK-3", "Dropped"), true));
       throw new Error("stop"); // the cache layer's transaction throws: the service's is dropped
     }), /stop/);
     assert.equal(feed(url).length, before);
@@ -359,7 +344,7 @@ describe("the client", () => {
     assert.throws(() => remote.transaction(expression), Unavailable); // its abort, refused too, left to the service
     assert.throws(() => remote.poll(), Gone);
     assert.throws(() => remote.transaction(expression), (e: ServiceError) => e.status === 500 && e.error === "not json");
-    assert.throws(() => remote.transaction((txn: any = null) => frames(txn.exec(new Frame(), expression, true))),
+    assert.throws(() => remote.transaction((txn: any = null) => frames(txn.exec((f: any) => f, expression, true))),
       (e: ServiceError) => e instanceof Unavailable && /before its completion marker/.test(e.error));
     assert.equal(replies.length, 0);
   });
@@ -368,7 +353,7 @@ describe("the client", () => {
     const remote: any = new Remote(fresh("library"));
     let kept: any = null;
     remote.transaction((txn: any = null) => { kept = txn; });
-    assert.throws(() => frames(kept.exec(new Frame(), remote.Mutations.OfTransaction((t: any) => t.mutations([])), true)),
+    assert.throws(() => frames(kept.exec((f: any) => f, remote.Mutations.OfTransaction((t: any) => t.mutations([])), true)),
       /has ended/);
   });
 
