@@ -87,6 +87,27 @@ def test_made_it_holds_the_services_schemas_and_nothing_else(api):
     assert len(client.transaction(lambda t: named(t, "SICP"))) == 1
 
 
+def test_a_cache_layer_transduces_through_the_clients_interpreter_reading_the_services_data(api):
+    """`store.transduce`, a cache layer's, opens its layer below's transaction by the client's interpreter
+    (`Remote.interpreter()`, `Store.Interpreter`), the service's: its frames are the service's data, which it holds
+    none of, read through the client; in the follow mode `CATCH_UP` it reads the change feed first, as its interpreter
+    gives its transaction. The client's own `transduce` opens the service's transaction too."""
+    send, made = requests(api)
+    client = Store.Store(send)
+    remote = client._below
+    assert isinstance(remote.interpreter(), Store.Interpreter) and remote.interpreter() is remote.interpreter()
+    OfFrame = client.registered("References.OfFrame")
+    made.clear()
+    *items, end = client.transduce(lambda t: named(t, "SICP"))()
+    assert [item.as_schema() is OfFrame for item in items].count(True) == 1 and end.committed.get() is True
+    assert made[0] == ("GET", "/changes")  # caught up first
+    assert [method for method, _ in made[1:]] == ["POST"] * 3  # one transaction of the service's: open, exec, commit
+    assert names(client) == []  # read through the client: nothing held
+    *items, end = remote.transduce(lambda t: named(t, "LISP 1.5"))()
+    assert [item.as_schema().name for item in items] == ["References.OfFrame", "References.OfEnd"]
+    assert end.committed.get() is True
+
+
 def test_a_transaction_spans_several_exec_calls_in_one_transaction_of_the_service(api):
     """The client's transaction is one of the service's store, held open across each exec: what an exec wrote, the
     next reads, and the service's store commits it once the client's scope ends, a halted frame resumed in it."""

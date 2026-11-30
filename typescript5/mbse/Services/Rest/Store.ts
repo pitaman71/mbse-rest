@@ -8,9 +8,12 @@
  *
  * `new Remote(transport)` is the service at the other end of `transport` (`nodeTransport(base)` in Node,
  * `xhrTransport(base)` in a browser, or the URL, which chooses one): a store, a `Builders.Store` holding the schemas
- * alone, whose transaction is one of the service's store, held open by the service for as long as its own:
+ * alone, whose transaction is one of the service's store, held open by the service for as long as its own, given by its
+ * interpreter (`Interpreter`, `store.interpreter()`), as mbse-schemas has a layer give its transaction, so that
+ * `store.transduce`, the deprecated `store.transaction` and a cache layer over it
+ * (`below.interpreter().transaction(...)`) each open the service's:
  *
- * - `transaction((txn = null) => ...)` opens one (`POST /transactions`); its `exec(frame, remainder, allowWrite)` is a
+ * - its interpreter's `transaction((txn) => ...)` opens one (`POST /transactions`); its `exec(frame, remainder, allowWrite)` is a
  *   request (`POST /transactions/{id}/exec`) carrying the expression, the subterm the remainder starts at
  *   (`Transactions.subterm`), and the input frames, each a `References.OfFrame` value, answered with the stream
  *   `txn.exec` gave there, each item read back as this store's `References.OfFrame` or `References.OfEnd` value,
@@ -333,25 +336,92 @@ function collected(stream: Transactions.Observable<any>): any[] {
   return items;
 }
 
-/** A transaction of the service's store, open for one of this store's: what a cache layer over the store is given by
- * `transaction(...)`. It lives as long as its scope. */
-export class Transaction {
-  ended = false;
+/** A transaction of the service's store, open for one of this store's (`Interpreter.transaction`): what a cache layer
+ * over the store is given by its layer below's interpreter, and `store.transduce` and the deprecated
+ * `store.transaction` open. Its `exec` its interpreter forwards to the service (`Interpreter.exec`). It lives as long as
+ * its scope, within this store's own transaction, `local`, which runs the installs it is given and commits after the
+ * service's. */
+export class Transaction extends Transactions.Transaction {
+  readonly life: { ended: boolean };
+  readonly id: string;
+  readonly local: any;
+  readonly remote: Remote;
 
-  constructor(readonly _remote: Remote, readonly id: string, readonly _local: any) {}
+  constructor(interpreter: Interpreter, id: string, local: any) {
+    const life = { ended: false };
+    super(interpreter, life);
+    this.life = life;
+    this.id = id;
+    this.local = local;
+    this.remote = interpreter.store as Remote;
+  }
 
-  /** Executes the suffix of a transaction's expression over input frames within the service's transaction, as
-   * `Transactions.Transaction.exec` does in a process, taking and giving what it does: `frame`, a `References.OfFrame`
-   * value of this store's, a callback building one, or a stream of them; `remainder`, the visitor of the term where
-   * execution starts, of a `Mutations.OfTransaction` of this store's, the expression itself, a callback building one,
-   * or null, nothing. Gives the stream the service gave, an observable, its request made as it is subscribed to, each
-   * item this store's `References.OfFrame` or `References.OfEnd` value, terminal frames among them, for the outermost
-   * caller to leave out; an error of no one frame, the observable's error, as the service's store raised it. */
-  exec(frame: unknown, remainder: unknown, allowWrite: boolean): Transactions.Observable<any> {
+  get ended(): boolean {
+    return this.life.ended;
+  }
+
+  /** Commits the service's transaction; what the service's follow gave of it given to the followers. A refusal thrown,
+   * as the service's store raised it, nothing committed. */
+  commit(): void {
+    this.life.ended = true;
+    const rest = this.remote._rest;
+    const committed = rest.call("POST", `/transactions/${encodeURIComponent(this.id)}/commit`) as Map<string, unknown>;
+    const journal = committed.get("journal") as Map<string, unknown>[];
+    if (journal.length > 0) {
+      rest.give(journal);
+      // read to just before it: the feed holds nothing else to it
+      if ((committed.get("after") ?? null) === rest.head) rest.head = journal.at(-1)!.get("id") as string;
+    }
+  }
+
+  /** Drops the service's transaction; a failure to reach the service is left to it, which drops one left idle. */
+  abort(): void {
+    this.life.ended = true;
+    try {
+      this.remote._rest.call("DELETE", `/transactions/${encodeURIComponent(this.id)}`);
+    } catch (refused) {
+      if (!(refused instanceof ServiceError || refused instanceof TransportError)) throw refused;
+    }
+  }
+}
+
+/** The interpreter of the service as a layer below, `Remote`'s (`store.interpreter()`): a store in memory's over the
+ * schemas it holds, whose transaction is one of the service's store, opened over HTTP (`POST /transactions`) and
+ * committed (`POST /transactions/{id}/commit`) where its body returns, dropped (`DELETE /transactions/{id}`) where it
+ * throws, within this store's own transaction, which runs the installs it is given and commits after it; and whose
+ * `exec` is a request (`POST /transactions/{id}/exec`), the service executing it, not this store. */
+export class Interpreter extends Transactions.InMemory {
+  override transaction<T>(body: (txn: Transactions.Transaction) => T): T {
+    return super.transaction((local) => { // this store's own: the installs it is given, committed after
+      const opened = (this.store as Remote)._rest.call("POST", "/transactions") as Map<string, unknown>;
+      const txn = new Transaction(this, opened.get("transaction") as string, local);
+      let result: T;
+      try {
+        result = body(txn);
+      } catch (error) {
+        txn.abort();
+        throw error;
+      }
+      txn.commit();
+      return result;
+    });
+  }
+
+  /** `txn.exec` within a transaction of the service's store, `txn`, executed there, taking and giving what
+   * `Transactions.Transaction.exec` does: `frame`, a `References.OfFrame` value of this store's, a callback building
+   * one, or a stream of them; `remainder`, the visitor of the term where execution starts, of a `Mutations.OfTransaction`
+   * of this store's, the expression itself, a callback building one, or null, nothing. Gives the stream the service
+   * gave, an observable, its request made as it is subscribed to, each item this store's `References.OfFrame` or
+   * `References.OfEnd` value, terminal frames among them, for the outermost caller to leave out; an error of no one
+   * frame, the observable's error, as the service's store raised it. An install, executed from its root term, is run
+   * in this store too, within its own transaction, `txn.local`. */
+  override exec(txn: Transactions.Transaction, frame: unknown, remainder: unknown,
+    allowWrite: boolean): Transactions.Observable<any> {
+    if (!(txn instanceof Transaction)) return super.exec(txn, frame, remainder, allowWrite); // this store's own, of an install
     return new Observable<any>((observer) => {
       let items: any[];
       try {
-        items = this.items(frame, remainder, allowWrite);
+        items = this.items(txn, frame, remainder, allowWrite);
       } catch (error) {
         observer.error!(error);
         return;
@@ -364,9 +434,9 @@ export class Transaction {
     });
   }
 
-  items(frame: unknown, remainder: unknown, allowWrite: boolean): any[] {
-    if (this.ended) throw new ValueError("a transaction's exec runs within it: this one has ended (store.transaction)");
-    const remote = this._remote;
+  items(txn: Transaction, frame: unknown, remainder: unknown, allowWrite: boolean): any[] {
+    if (txn.ended) throw new ValueError("a transaction's exec runs within it: this one has ended (store.transaction)");
+    const remote = this.store as Remote & any;
     const OfFrame = remote.registered("References.OfFrame");
     const term = remainder === null || remainder === undefined ? null
       : visitor(remainder) ? remainder : remote.expressed(remainder);
@@ -379,15 +449,15 @@ export class Transaction {
       const subterm = Transactions.subterm(term);
       body.set("expression", Plain.ToPlain(remote).Transaction(expression)).set("remainder", subterm);
       if (fromRoot(expression, subterm) && installs(remote, body.get("expression"))) {
-        for (const made of collected(this._local.exec(inputs, expression, allowWrite))) {
+        for (const made of collected(txn.local.exec(inputs, expression, allowWrite))) {
           if (made.as_schema() === OfFrame) raised(made);
         }
       }
     }
-    const text = remote._rest.send("POST", `/transactions/${encodeURIComponent(this.id)}/exec`, body);
-    const lines = text.split("\n").filter((line) => line.trim() !== "");
+    const text = remote._rest.send("POST", `/transactions/${encodeURIComponent(txn.id)}/exec`, body);
+    const lines = text.split("\n").filter((line: string) => line.trim() !== "");
     const OfItem = remote.registered("References.OfItem");
-    const items = lines.map((line) => held(J.FromJSON(remote)(OfItem, line)));
+    const items = lines.map((line: string) => held(J.FromJSON(remote)(OfItem, line)));
     const last = items[items.length - 1];
     if (last === undefined || last.as_schema() === OfFrame || (last.scope.get() ?? null) !== null) {
       throw new Unavailable(503, J.dumps(new Map([["error",
@@ -398,58 +468,21 @@ export class Transaction {
 }
 
 /** The service that `transport` reaches, or the service at the URL `transport` (`transportFor`), as a layer below: a
- * store holding the schemas alone, whose transaction is the service's. */
+ * store holding the schemas alone, whose interpreter (`Interpreter`, `store.interpreter()`) gives the service's
+ * transaction, so that `store.transduce`, the deprecated `store.transaction`, and a cache layer over it, each opening
+ * its layer below's by `below.interpreter().transaction(...)`, open the service's. */
 export class Remote extends Builders.Store {
   _rest: Connection;
+  _restInterpreter: Interpreter;
 
   constructor(transport: Transport | string) {
     super();
     this._rest = new Connection(typeof transport === "string" ? transportFor(transport) : transport);
+    this._restInterpreter = new Interpreter(this);
   }
 
-  /** Given a function that declares no parameter, the scope of a transaction of the service's store: it is given the
-   * transaction (`Transaction`), committed where it returns, dropped where it throws; this store's own transaction,
-   * which runs the installs it is given, commits after it. Given a transaction's expression, it executed over one empty
-   * frame, writing, within one, its frames given back, each a `References.OfFrame` value, its terminal ones left out,
-   * as the outermost caller leaves them; the first error annotated on one thrown. */
-  override transaction(spec: unknown): any {
-    if (typeof spec === "function" && spec.length === 0) return this.opened(spec as (txn: unknown) => unknown);
-    const OfFrame = this.registered("References.OfFrame");
-    return this.opened((txn: any = null) => {
-      const frames = collected((txn as Transaction).exec(this.References.OfFrame((f: any) => f), spec, true))
-        .filter((each) => each.as_schema() === OfFrame && each.terminal.get() !== true);
-      for (const frame of frames) raised(frame);
-      return frames;
-    });
-  }
-
-  opened<T>(body: (txn: unknown) => T): T {
-    return super.transaction((local: any = null) => {
-      const opened = this._rest.call("POST", "/transactions") as Map<string, unknown>;
-      const txn = new Transaction(this, opened.get("transaction") as string, local);
-      let result: T;
-      try {
-        result = body(txn);
-      } catch (error) {
-        txn.ended = true;
-        try {
-          this._rest.call("DELETE", `/transactions/${encodeURIComponent(txn.id)}`);
-        } catch (refused) {
-          if (!(refused instanceof ServiceError || refused instanceof TransportError)) throw refused;
-        }
-        throw error;
-      }
-      txn.ended = true;
-      const committed = this._rest.call("POST", `/transactions/${encodeURIComponent(txn.id)}/commit`) as
-        Map<string, unknown>;
-      const journal = committed.get("journal") as Map<string, unknown>[];
-      if (journal.length > 0) {
-        this._rest.give(journal);
-        // read to just before it: the feed holds nothing else to it
-        if ((committed.get("after") ?? null) === this._rest.head) this._rest.head = journal.at(-1)!.get("id") as string;
-      }
-      return result;
-    });
+  override interpreter(): Interpreter {
+    return this._restInterpreter;
   }
 
   /** Gives `follower` each transaction the service's store commits from now, once each, in its order, as a
@@ -472,16 +505,27 @@ export class Remote extends Builders.Store {
   }
 }
 
-/** A cache layer over the service (`Store`), which reads the change feed to its head before each transaction, in the
- * follow mode `CATCH_UP`. */
+/** The interpreter of a cache layer over the service (`Store`) in the follow mode `CATCH_UP`: a store in memory's,
+ * which reads the change feed to its head before each transaction it gives. */
+class CatchingUp extends Transactions.InMemory {
+  override transaction<T>(body: (txn: Transactions.Transaction) => T): T {
+    (this.store as Cached)._restRemote.poll();
+    return super.transaction(body);
+  }
+}
+
+/** A cache layer over the service (`Store`), whose interpreter, in the follow mode `CATCH_UP`, reads the change feed to
+ * its head before each transaction (`CatchingUp`). */
 class Cached extends Builders.Store {
+  readonly _restInterpreter: CatchingUp | null;
+
   constructor(readonly _restRemote: Remote, readonly _restMode: string) {
     super(_restRemote);
+    this._restInterpreter = _restMode === CATCH_UP ? new CatchingUp(this) : null;
   }
 
-  override transaction(spec: unknown): any {
-    if (this._restMode === CATCH_UP) this._restRemote.poll();
-    return super.transaction(spec);
+  override interpreter(): any {
+    return this._restInterpreter ?? super.interpreter();
   }
 }
 
