@@ -19,8 +19,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Builders, Changes, JSON as J, Plain, Transactions } from "@mbse/schemas/Framework";
 import { LookupError, ValueError } from "@mbse/schemas/Framework/Errors";
 import { Gone, ServiceError, TransportError, Unavailable } from "../mbse/Services/Rest/Client.js";
-import { CATCH_UP, nodeTransport, POLLED, Remote, Store, transportFor, xhrTransport, type Reply, type Transport }
-  from "../mbse/Services/Rest/Store.js";
+import { CATCH_UP, Interpreter, nodeTransport, POLLED, Remote, Store, transportFor, xhrTransport, type Reply,
+  type Transport } from "../mbse/Services/Rest/Store.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../../..");  // beside this repository's checkout: its siblings (siblings.json)
@@ -166,6 +166,15 @@ function frames(stream: any): any[] {
   return given.filter((item) => item.as_schema().name === "References.OfFrame");
 }
 
+/** The items of a stream, its error thrown. */
+function collect(stream: any): any[] {
+  const given: any[] = [];
+  let failure: { error: unknown } | null = null;
+  stream.subscribe({ next: (item: any) => given.push(item), error: (error: unknown) => { failure = { error }; } });
+  if (failure !== null) throw (failure as { error: unknown }).error;
+  return given;
+}
+
 /** A transport to the service at `url`, and the requests made through it, each its method and its path. */
 function requests(url: string): [Transport, [string, string][]] {
   const sent = nodeTransport(url);
@@ -194,6 +203,23 @@ describe("the client", () => {
     assert.deepEqual(made.slice(2).map(([method]) => method), ["GET", "POST", "POST", "POST"]);
     assert.deepEqual(names(client), []); // it holds none of the books: nothing is loaded
     assert.equal(client.transaction(named("SICP")).length, 1);
+  });
+
+  test("a cache layer transduces through the client's interpreter, reading the service's data", () => {
+    const [transport, made] = requests(fresh("library"));
+    const client: any = Store(transport);
+    const remote = client._below;
+    assert.ok(remote.interpreter() instanceof Interpreter && remote.interpreter() === remote.interpreter());
+    made.length = 0;
+    const items = collect(client.transduce(named("SICP"))());
+    assert.equal(items.filter((item) => item.as_schema().name === "References.OfFrame").length, 1);
+    assert.equal(items.at(-1).committed.get(), true);
+    assert.deepEqual(made[0], ["GET", "/changes"]); // caught up first
+    assert.deepEqual(made.slice(1).map(([method]) => method), ["POST", "POST", "POST"]); // one transaction of the service's: open, exec, commit
+    assert.deepEqual(names(client), []); // read through the client: nothing held
+    const own = collect(remote.transduce(named("LISP 1.5"))());
+    assert.deepEqual(own.map((item) => item.as_schema().name), ["References.OfFrame", "References.OfEnd", "References.OfEnd"]);
+    assert.equal(own.at(-1).committed.get(), true);
   });
 
   test("a transaction spans several exec calls, in one transaction of the service", () => {

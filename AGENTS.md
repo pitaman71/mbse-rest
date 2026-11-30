@@ -30,7 +30,7 @@ directory that holds `mbse/`; npm: the package's directory), where the package s
   PRI-024: no format of mbse-rest's own; what `txn.exec` takes and gives, its frames' values and the visitor of the
   term where the rest starts, carried as they are, `Transactions.remainder` and `Transactions.subterm` placing the term);
   `Store.py` and `Store.ts` the client, `Remote`, the service as a layer below (a `Builders.Store` holding the schemas
-  alone, whose transaction is the service's), and `Store`, a cache layer over it, in a follow mode, the same in both
+  alone, whose interpreter, `store.interpreter()`, gives the service's transaction, as every layer gives its own), and `Store`, a cache layer over it, in a follow mode, the same in both
   languages: a change to one is made to the other. Both use mbse-schemas' public interface alone: no private name of
   it, nor a subclass overriding one (mbse-basis [CAP-306: a public store-below interface](https://github.com/pitaman71/mbse-basis/blob/main/docs/capabilities/README.md#CAP-306)). Their deliberate differences: the
   transport, synchronous in both since the store interface is, Python's through the standard library, TypeScript's

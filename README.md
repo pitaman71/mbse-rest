@@ -62,7 +62,8 @@ variable is in `Service.from_environment`; `Service.app(installs, store, seed)` 
 
 ## Using the client
 
-The service as a layer below (`Remote`), a store holding the schemas alone whose transaction is the service's, and an
+The service as a layer below (`Remote`), a store holding the schemas alone whose interpreter (`store.interpreter()`)
+gives the service's transaction, as every layer gives its own, and an
 app's store over it, a cache layer (`Store`), given the installs the service was given, and what others commit by the
 change feed, in a follow mode chosen as it is made: `CATCH_UP`, the default, reads the feed to its head before each
 transaction; `POLLED` on `poll()` alone, reading what it holds a poll behind.

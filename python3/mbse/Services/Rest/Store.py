@@ -7,10 +7,12 @@ written against mbse-schemas' public interface alone
 
 `Remote(transport)` is the service at the other end of `transport`, `Http(base)` for one at a URL: a store, a
 `Builders.Store` holding the schemas alone, whose transaction is one of the service's store, held open by the service
-for as long as its own (`Service`'s request sequence):
+for as long as its own (`Service`'s request sequence), given by its interpreter (`Interpreter`, `store.interpreter()`),
+as mbse-schemas has a layer give its transaction, so that `store.transduce`, the deprecated `store.transaction` and a
+cache layer over it (`below.interpreter().transaction()`) each open the service's:
 
-- `transaction()` opens one (`POST /transactions`); its `exec(frame, remainder, allow_write)` is a request
-  (`POST /transactions/{id}/exec`) carrying the expression, the subterm the remainder starts at
+- its interpreter's `transaction()` opens one (`POST /transactions`); its `exec(frame, remainder, allow_write)` is a
+  request (`POST /transactions/{id}/exec`) carrying the expression, the subterm the remainder starts at
   (`Transactions.subterm`), and the input frames, each a `References.OfFrame` value, answered with the stream `txn.exec`
   gave there, each item read back as this store's `References.OfFrame` or `References.OfEnd` value, terminal frames
   among them, a frame's remainder a position in the expression given; the scope's end commits it (`POST /transactions/{id}/commit`), a refusal raised as the error
@@ -46,8 +48,8 @@ from typing import Any
 
 from mbse.Schemas.Framework import JSON, Builders, Plain, Transactions
 
-__all__ = ["Transport", "Http", "Remote", "Store", "Transaction", "ServiceError", "Gone", "Unavailable", "REFUSALS",
-           "CATCH_UP", "POLLED", "item", "end"]
+__all__ = ["Transport", "Http", "Remote", "Store", "Interpreter", "Transaction", "ServiceError", "Gone", "Unavailable",
+           "REFUSALS", "CATCH_UP", "POLLED", "item", "end"]
 
 PlainData = Any
 
@@ -253,26 +255,80 @@ def _from_root(expression: Any, subterm: str) -> bool:
     return subterm == "$" or any(Transactions.subterm(entry.term) == subterm for entry in expression.mutations)
 
 
-class Transaction:
-    """A transaction of the service's store, open for one of this store's: what a cache layer over the store is given
-    by `transaction()`. It lives as long as its scope, within this store's own transaction, `local`, which runs the
-    installs it is given and commits after the service's."""
+class Transaction(Transactions.Transaction):
+    """A transaction of the service's store, open for one of this store's (`Interpreter.transaction`): what a cache
+    layer over the store is given by its layer below's interpreter, and `store.transduce` and the deprecated
+    `store.transaction` open. Its `exec` its interpreter forwards to the service (`Interpreter.exec`). It lives as long
+    as its scope, within this store's own transaction, `local`, which runs the installs it is given and commits after
+    the service's."""
 
-    def __init__(self, remote: Remote, id: str, local: Any) -> None:
-        self._remote, self.id, self._local = remote, id, local
+    def __init__(self, interpreter: Interpreter, id: str, local: Any) -> None:
+        self.life = _Life()
+        super().__init__(interpreter, self.life)
+        self.id, self.local, self.remote = id, local, interpreter.store
+
+    @property
+    def ended(self) -> bool:
+        return self.life.ended
+
+    def commit(self) -> None:
+        """Commits the service's transaction; what the service's follow gave of it given to the followers. A refusal
+        raised, as the service's store raised it, nothing committed."""
+        self.life.ended = True
+        rest = self.remote._rest
+        committed = rest.call("POST", f"/transactions/{self.id}/commit")
+        if committed["journal"]:
+            rest.give(committed["journal"])
+            if committed.get("after") == rest.head:  # read to just before it: the feed holds nothing else to it
+                rest.head = committed["journal"][-1]["id"]
+
+    def abort(self) -> None:
+        """Drops the service's transaction; a failure to reach the service is left to it, which drops one left idle."""
+        self.life.ended = True
+        with contextlib.suppress(ServiceError, OSError):
+            self.remote._rest.call("DELETE", f"/transactions/{self.id}")
+
+
+class _Life:
+    """Whether a transaction of the service's store has ended: refused used after."""
+
+    def __init__(self) -> None:
         self.ended = False
 
-    def exec(self, frame: Any, remainder: Any, allow_write: bool) -> Iterator[Any]:
-        """Executes the suffix of a transaction's expression over input frames within the service's transaction, as
-        `Transactions.Transaction.exec` does in a process, taking and giving what it does: `frame`, a
-        `References.OfFrame` value of this store's, a callback building one, or a stream of them; `remainder`, the
-        visitor of the term where execution starts, of a `Mutations.OfTransaction` of this store's, the expression
-        itself, a callback building one, or None, nothing. Gives the stream the service gave, each item this store's
-        `References.OfFrame` or `References.OfEnd` value, terminal frames among them, for the outermost caller to leave
-        out; an error of no one frame raised as the service's store raised it."""
-        if self.ended:
+
+class Interpreter(Transactions.InMemory):
+    """The interpreter of the service as a layer below, `Remote`'s (`store.interpreter()`): a store in memory's over
+    the schemas it holds, whose transaction is one of the service's store, opened over HTTP (`POST /transactions`) and
+    committed (`POST /transactions/{id}/commit`) where its scope ends, dropped (`DELETE /transactions/{id}`) where it
+    raises, within this store's own transaction, which runs the installs it is given and commits after it; and whose
+    `exec` is a request (`POST /transactions/{id}/exec`), the service executing it, not this store."""
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[Transaction]:  # type: ignore[override]
+        with super().transaction() as local:  # this store's own: the installs it is given, committed after
+            opened = self.store._rest.call("POST", "/transactions")
+            txn = Transaction(self, opened["transaction"], local)
+            try:
+                yield txn
+            except BaseException:
+                txn.abort()
+                raise
+            txn.commit()
+
+    def exec(self, txn: Any, frame: Any, remainder: Any, allow_write: bool) -> Iterator[Any]:
+        """`txn.exec` within a transaction of the service's store, `txn`, executed there, taking and giving what
+        `Transactions.Transaction.exec` does: `frame`, a `References.OfFrame` value of this store's, a callback building
+        one, or a stream of them; `remainder`, the visitor of the term where execution starts, of a
+        `Mutations.OfTransaction` of this store's, the expression itself, a callback building one, or None, nothing.
+        Gives the stream the service gave, each item this store's `References.OfFrame` or `References.OfEnd` value,
+        terminal frames among them, for the outermost caller to leave out; an error of no one frame raised as the
+        service's store raised it. An install, executed from its root term, is run in this store too, within its own
+        transaction, `txn.local`."""
+        if not isinstance(txn, Transaction):  # this store's own transaction, of an install: executed here
+            return super().exec(txn, frame, remainder, allow_write)
+        if txn.ended:
             raise ValueError("a transaction's exec runs within it: this one has ended (store.transaction)")
-        remote = self._remote
+        remote = self.store
         OfFrame, OfItem = remote.registered("References.OfFrame"), remote.registered("References.OfItem")
         term = remainder if remainder is None or hasattr(remainder, "as_schema") else remote.expressed(remainder)
         inputs = [frame] if hasattr(frame, "as_schema") or callable(frame) else list(frame)
@@ -283,68 +339,29 @@ class Transaction:
             expression = Transactions.expression(term)
             body["expression"], body["remainder"] = Plain.ToPlain(remote).Transaction(expression), Transactions.subterm(term)
             if _from_root(expression, body["remainder"]) and _installs(remote, body["expression"]):
-                for made in self._local.exec(inputs, expression, allow_write):
+                for made in txn.local.exec(inputs, expression, allow_write):
                     if made.as_schema() is OfFrame:
                         _raised(made)
-        text = remote._rest.send("POST", f"/transactions/{self.id}/exec", body)
+        text = remote._rest.send("POST", f"/transactions/{txn.id}/exec", body)
         items = [_held(JSON.FromJSON(remote)(OfItem, line)) for line in text.splitlines() if line.strip()]
         if not items or items[-1].as_schema() is OfFrame or items[-1].scope.get() is not None:
             raise Unavailable(503, "the service's stream ended before its completion marker: nothing it gave is whole")
         return iter(items[:-1])
 
-    def commit(self) -> None:
-        """Commits the service's transaction; what the service's follow gave of it given to the followers. A refusal
-        raised, as the service's store raised it, nothing committed."""
-        self.ended = True
-        rest = self._remote._rest
-        committed = rest.call("POST", f"/transactions/{self.id}/commit")
-        if committed["journal"]:
-            rest.give(committed["journal"])
-            if committed.get("after") == rest.head:  # read to just before it: the feed holds nothing else to it
-                rest.head = committed["journal"][-1]["id"]
-
-    def abort(self) -> None:
-        """Drops the service's transaction; a failure to reach the service is left to it, which drops one left idle."""
-        self.ended = True
-        with contextlib.suppress(ServiceError, OSError):
-            self._remote._rest.call("DELETE", f"/transactions/{self.id}")
-
 
 class Remote(Builders.Store):
     """The service that `transport` reaches, or the service at the URL `transport`, as a layer below: a store holding
-    the schemas alone, whose transaction is the service's."""
+    the schemas alone, whose interpreter (`Interpreter`, `store.interpreter()`) gives the service's transaction, so that
+    `store.transduce`, the deprecated `store.transaction`, and a cache layer over it, each opening its layer below's
+    by `below.interpreter().transaction()`, open the service's."""
 
     def __init__(self, transport: Transport | str) -> None:
         super().__init__()
         self._rest = _Connection(Http(transport) if isinstance(transport, str) else transport)
+        self._rest_interpreter = Interpreter(self)
 
-    def transaction(self, spec: Any = None) -> Any:
-        """With no `spec`, the scope of a transaction of the service's store, giving it (`Transaction`): committed where
-        the scope ends, dropped where it raises; this store's own transaction, which runs the installs it is given,
-        commits after it. With a transaction's expression, it executed over one empty frame,
-        writing, within one, its frames given back, each a `References.OfFrame` value, its terminal ones left out, as
-        the outermost caller leaves them; the first error annotated on one raised."""
-        if spec is None:
-            return self._opened()
-        OfFrame = self.registered("References.OfFrame")
-        with self._opened() as txn:
-            frames = [item for item in txn.exec(lambda f: f, spec, True)
-                      if item.as_schema() is OfFrame and not item.terminal.get()]
-            for frame in frames:
-                _raised(frame)
-        return frames
-
-    @contextlib.contextmanager
-    def _opened(self) -> Iterator[Transaction]:
-        with Builders.Store.transaction(self) as local:  # this store's own: the installs it is given, committed after
-            opened = self._rest.call("POST", "/transactions")
-            txn = Transaction(self, opened["transaction"], local)
-            try:
-                yield txn
-            except BaseException:
-                txn.abort()
-                raise
-            txn.commit()
+    def interpreter(self) -> Interpreter:
+        return self._rest_interpreter
 
     def follow(self, follower: Callable[[PlainData], None]) -> Callable[[], None]:
         """Gives `follower` each transaction the service's store commits from now, once each, in its order, as a
@@ -367,18 +384,26 @@ class Remote(Builders.Store):
         return self._rest.head
 
 
+class _CatchingUp(Transactions.InMemory):
+    """The interpreter of a cache layer over the service (`Store`) in the follow mode `CATCH_UP`: a store in memory's,
+    which reads the change feed to its head before each transaction it gives."""
+
+    def transaction(self) -> Any:
+        self.store._rest_remote.poll()
+        return super().transaction()
+
+
 class _Cached(Builders.Store):
-    """A cache layer over the service (`Store`), which reads the change feed to its head before each transaction, in
-    the follow mode `CATCH_UP`."""
+    """A cache layer over the service (`Store`), whose interpreter, in the follow mode `CATCH_UP`, reads the change
+    feed to its head before each transaction (`_CatchingUp`)."""
 
     def __init__(self, remote: Remote, mode: str) -> None:
         super().__init__(remote)
-        self._rest_remote, self._rest_mode = remote, mode
+        self._rest_remote = remote
+        self._rest_interpreter = _CatchingUp(self) if mode == CATCH_UP else None
 
-    def transaction(self, spec: Any = None) -> Any:
-        if self._rest_mode == CATCH_UP:
-            self._rest_remote.poll()
-        return super().transaction(spec)
+    def interpreter(self) -> Any:
+        return super().interpreter() if self._rest_interpreter is None else self._rest_interpreter
 
 
 def Store(transport: Transport | str | Remote, follow: str = CATCH_UP) -> Builders.Store:
